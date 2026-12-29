@@ -58,6 +58,7 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
@@ -69,6 +70,14 @@ const CONFIG_URL = process.env.CONFIG_URL || '';
 const CONFIG_TOKEN = process.env.CONFIG_TOKEN || '';
 let CONFIG_HOST = '';
 try { CONFIG_HOST = new URL(CONFIG_URL).host; } catch {}
+// Admin push (2026-12-29): patrol pushes rotated upstream config directly
+// with a bearer token, so credential rotation needs no hosted config
+// upload and no per-rotation approval. CONFIG_JSON seeds lines at boot;
+// an admin push overrides CONFIG_URL fetches until restart, and patrol
+// re-pushes after any restart when the status hash mismatches.
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+let adminOverride = false;
+let configHash = '';
 const envNum = (v, d) => { const n = Number(v); return v !== undefined && Number.isFinite(n) && n >= 0 ? n : d; };
 // Idle self-probe (2026-12-12): synthetic dials keep the self-heal
 // watchdog fed when subscription routing starves this relay of real
@@ -219,7 +228,29 @@ function fetchFailed(reason) {
   scheduleFetch(fetchFailures < 3 ? 30 * 1000 : 5 * 60 * 1000);
 }
 
+
+function applyConfig(cfg, source) {
+  const next = {};
+  for (const [id, l] of Object.entries((cfg && cfg.lines) || {})) {
+    const ub = uuidBytes(l.uuid);
+    if (ub && l.path && l.ur_host && l.ur_port) {
+      next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+    }
+  }
+  if (!Object.keys(next).length) return false;
+  LINES = next;
+  const canon = Object.keys(next).sort().map((k) => {
+    const l = next[k];
+    return [l.id, k, l.uuidBuf.toString('hex'), l.ur_host, l.ur_port].join('|');
+  }).join('\n');
+  configHash = crypto.createHash('sha256').update(canon).digest('hex');
+  console.log('config loaded:', Object.keys(next).join(','), 'via', source);
+  try { warmSyncPools(); } catch {} // boot seed runs before warmPools init; sweeper syncs
+  return true;
+}
+
 function fetchConfig(url, redirectsLeft) {
+  if (adminOverride) return;
   if (!CONFIG_URL) return;
   const target = url || CONFIG_URL;
   const hops = redirectsLeft === undefined ? 3 : redirectsLeft;
@@ -257,19 +288,9 @@ function fetchConfig(url, redirectsLeft) {
       }
       try {
         const cfg = JSON.parse(body);
-        const next = {};
-        for (const [id, l] of Object.entries(cfg.lines || {})) {
-          const ub = uuidBytes(l.uuid);
-          if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
-          }
-        }
-        if (Object.keys(next).length) {
+        if (applyConfig(cfg, 'CONFIG_URL')) {
           settled = true;
-          LINES = next;
           fetchFailures = 0;
-          console.log('config loaded:', Object.keys(next).join(','));
-          warmSyncPools();
           scheduleFetch(5 * 60 * 1000);
         } else {
           fail(`status ${status} but no usable lines, body: ${body.slice(0, 80)}`);
@@ -282,9 +303,44 @@ function fetchConfig(url, redirectsLeft) {
   req.setTimeout(15000, () => { req.destroy(); fail('request timeout'); });
   req.on('error', (e) => fail(`network error: ${e.message}`));
 }
+try {
+  if (process.env.CONFIG_JSON) applyConfig(JSON.parse(process.env.CONFIG_JSON), 'CONFIG_JSON');
+} catch (e) { console.error('CONFIG_JSON parse failed:', e.message); }
 fetchConfig();
 
 const server = http.createServer((req, res) => {
+  let pathname = '';
+  try { pathname = new URL(req.url, 'http://x').pathname; } catch {}
+  if (pathname === '/admin/status' || pathname === '/admin/config') {
+    const auth = req.headers.authorization || '';
+    const ok = ADMIN_TOKEN && auth.length === ADMIN_TOKEN.length + 7 &&
+      crypto.timingSafeEqual(Buffer.from(auth), Buffer.from('Bearer ' + ADMIN_TOKEN));
+    if (!ok) { res.writeHead(404); res.end(); return; }
+    if (pathname === '/admin/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, hash: configHash, paths: Object.keys(LINES), adminOverride }));
+      return;
+    }
+    if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+    let body = '';
+    req.on('data', (d) => { body += d; if (body.length > 65536) req.destroy(); });
+    req.on('end', () => {
+      try {
+        if (applyConfig(JSON.parse(body), 'admin')) {
+          adminOverride = true;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, hash: configHash, paths: Object.keys(LINES) }));
+        } else {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'no usable lines' }));
+        }
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'bad json' }));
+      }
+    });
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade+token+probe -->');
 });

@@ -311,7 +311,7 @@ fetchConfig();
 const server = http.createServer((req, res) => {
   let pathname = '';
   try { pathname = new URL(req.url, 'http://x').pathname; } catch {}
-  if (pathname === '/admin/status' || pathname === '/admin/config') {
+  if (pathname === '/admin/status' || pathname === '/admin/config' || pathname === '/admin/probe') {
     const auth = req.headers.authorization || '';
     const ok = ADMIN_TOKEN && auth.length === ADMIN_TOKEN.length + 7 &&
       crypto.timingSafeEqual(Buffer.from(auth), Buffer.from('Bearer ' + ADMIN_TOKEN));
@@ -319,6 +319,65 @@ const server = http.createServer((req, res) => {
     if (pathname === '/admin/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, hash: configHash, paths: Object.keys(LINES), adminOverride }));
+      return;
+    }
+
+    if (pathname === '/admin/probe') {
+      // Server-side egress probe through the current line's upstream, so the
+      // patrol can test candidates over HTTPS only (no direct TCP approvals).
+      if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+      let body = '';
+      req.on('data', (d) => { body += d; if (body.length > 65536) req.destroy(); });
+      req.on('end', () => {
+        let target, maxBytes = 65536;
+        try {
+          const j = JSON.parse(body);
+          target = new URL(j.url);
+          if (j.max_bytes) maxBytes = Math.min(8000000, Math.max(1024, j.max_bytes | 0));
+        } catch { res.writeHead(400, {'Content-Type':'application/json'}); res.end(JSON.stringify({ok:false,error:'bad url'})); return; }
+        const allowed = ['api.ipify.org','my.ippure.com','speed.cloudflare.com'];
+        if (target.protocol !== 'https:' || !allowed.includes(target.hostname)) {
+          res.writeHead(400, {'Content-Type':'application/json'}); res.end(JSON.stringify({ok:false,error:'host not allowed'})); return;
+        }
+        const line = Object.values(LINES)[0];
+        if (!line) { res.writeHead(503, {'Content-Type':'application/json'}); res.end(JSON.stringify({ok:false,error:'no line'})); return; }
+        const t0 = Date.now();
+        dialViaProxy(line, target.hostname, 443, (err, sock, rest) => {
+          if (err) { res.writeHead(200, {'Content-Type':'application/json'}); res.end(JSON.stringify({ok:false,error:String(err.message||err),ms:Date.now()-t0})); return; }
+          const tlsSock = tls.connect({ socket: sock, servername: target.hostname }, () => {
+            tlsSock.write(`GET ${target.pathname}${target.search} HTTP/1.1\r\nHost: ${target.hostname}\r\nUser-Agent: patrol-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
+          });
+          let chunks = [], total = 0, done = false;
+          const finish = () => {
+            if (done) return; done = true;
+            const raw = Buffer.concat(chunks);
+            const sep = raw.indexOf('\r\n\r\n');
+            const head = sep >= 0 ? raw.subarray(0, sep).toString('latin1') : '';
+            const status = parseInt((head.match(/HTTP\/1\.\d (\d+)/) || [])[1] || '0', 10);
+            let payload = sep >= 0 ? raw.subarray(sep + 4) : raw;
+            if (/transfer-encoding:\s*chunked/i.test(head)) {
+              // dechunk
+              const out = []; let off = 0;
+              while (off < payload.length) {
+                const eol = payload.indexOf('\r\n', off); if (eol < 0) break;
+                const n = parseInt(payload.subarray(off, eol).toString('latin1'), 16);
+                if (!n) break;
+                out.push(payload.subarray(eol + 2, eol + 2 + n)); off = eol + 2 + n + 2;
+              }
+              payload = Buffer.concat(out);
+            }
+            res.writeHead(200, {'Content-Type':'application/json'});
+            res.end(JSON.stringify({ ok: status >= 200 && status < 400, status, bytes: payload.length,
+              ms: Date.now() - t0, body: payload.subarray(0, 8192).toString('utf8') }));
+            tlsSock.destroy();
+          };
+          tlsSock.on('data', (d) => { chunks.push(d); total += d.length; if (total >= maxBytes) finish(); });
+          tlsSock.on('end', finish);
+          tlsSock.on('error', finish);
+          tlsSock.setTimeout(35000, () => { finish(); });
+          if (rest && rest.length) tlsSock.unshift(rest);
+        }, true);
+      });
       return;
     }
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
